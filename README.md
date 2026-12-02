@@ -180,6 +180,27 @@ export SYNC_TOKEN=ma_bi_mat_cua_nhom
 
 `SYNC_SERVER` nhận IPv4 hoặc tên máy, ví dụ tên máy trong Tailscale. Có thể đổi cổng bằng `SYNC_PORT`. Sau đó chỉ cần chạy `./client` là nối tới server tĩnh. Tham số dòng lệnh vẫn được ưu tiên, nên `./client 127.0.0.1` vẫn dùng được để thử với server local. Nếu không nối được trong 10 giây, client báo lỗi và thoát. Khi một bên mất mạng hoặc tắt máy đột ngột, TCP keepalive đóng kết nối sau khoảng 2 phút.
 
+### Chuyển server sang máy khác
+
+Server chạy trên máy nào cũng được, miễn là Ubuntu hoặc WSL Ubuntu có bật systemd. Nên chọn máy hay bật nhất. Máy chạy Linux thật tốt hơn WSL vì không cần giữ cửa sổ nào mở.
+
+1. **Sao lưu dữ liệu.** Từ một client đang nối được server cũ, `clone` từng thư mục cần giữ về máy, ví dụ `clone nhom/bai_tap sao_luu/bai_tap`.
+2. **Giữ mã cũ, nếu muốn.** Chép nội dung `/etc/linux-sync.env` trên máy cũ sang đúng đường dẫn đó trên máy mới trước khi cài. Script cài giữ nguyên tệp đã có, nên cả nhóm không phải đổi `SYNC_TOKEN`.
+3. **Gỡ server trên máy cũ.**
+
+   ```bash
+   sudo systemctl stop linux-sync
+   sudo systemctl clean --what=state linux-sync
+   sudo systemctl disable linux-sync
+   sudo rm -r /opt/linux-sync /etc/systemd/system/linux-sync.service /etc/linux-sync.env
+   sudo systemctl daemon-reload
+   sudo tailscale logout
+   ```
+
+   `systemctl clean --what=state` xóa thư mục dữ liệu `/var/lib/linux-sync`. Sau `tailscale logout`, vào trang Machines của admin console, mở menu `...` ở dòng `linux-sync-server` và chọn Remove. Nếu không xóa máy cũ, máy mới vào cùng mạng sẽ bị đặt tên `linux-sync-server-1`.
+4. **Cài server trên máy mới** theo mục "Dùng Tailscale" và "Cài server thành dịch vụ nền", rồi `rsync` các thư mục đã sao lưu lên lại.
+5. **Báo cho nhóm.** Link chia sẻ gắn với từng máy, nên phải tạo link chia sẻ mới cho máy mới và mọi người chấp nhận lại. Địa chỉ cũng đổi theo máy, nên mỗi người sửa `SYNC_SERVER` trong `~/.bashrc` sang địa chỉ mà `tailscale ip -4` in ra trên máy mới. Nếu không giữ mã cũ thì gửi thêm mã mới.
+
 ## Phạm vi
 
 Bản này đồng bộ theo lệnh, theo hai chiều tách riêng: `rsync` đẩy lên và `clone` tải về. Cả hai chỉ thêm và cập nhật tệp. Tệp bị xóa ở nguồn vẫn còn ở đích.
