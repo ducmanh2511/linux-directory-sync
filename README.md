@@ -129,17 +129,39 @@ Trên máy chủ Ubuntu, đứng trong thư mục dự án và chạy.
 ```bash
 sudo apt install build-essential libssl-dev
 make
-sudo install -D -m 755 server /opt/linux-sync/server
-echo "SYNC_TOKEN=$(openssl rand -hex 16)" | sudo tee /etc/linux-sync.env
-sudo chmod 600 /etc/linux-sync.env
-sudo cp deploy/linux-sync.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now linux-sync
+sudo bash deploy/install-server.sh
 ```
 
-Tệp `deploy/linux-sync.service` chạy server bằng một tài khoản tạm không có quyền gì và lưu dữ liệu ở `/var/lib/linux-sync/storage`. Server tự chạy lại khi bị lỗi hoặc khi máy khởi động lại. Xem log bằng `journalctl -u linux-sync -f`, trong đó dòng `CONNECTED from <IP>` cho biết máy nào vừa nối vào. Lấy mã để gửi cho cả nhóm bằng `sudo cat /etc/linux-sync.env`.
+Script chép `server` vào `/opt/linux-sync/`, tạo mã bí mật ngẫu nhiên trong `/etc/linux-sync.env` nếu chưa có, rồi bật dịch vụ `deploy/linux-sync.service`. Dịch vụ chạy server bằng một tài khoản tạm không có quyền gì và lưu dữ liệu ở `/var/lib/linux-sync/storage`. Server tự chạy lại khi bị lỗi hoặc khi máy khởi động lại. Sau khi sửa code, chạy lại `make` và script để cập nhật. Mã cũ được giữ nguyên.
+
+Xem log bằng `journalctl -u linux-sync -f`, trong đó dòng `CONNECTED from <IP>` cho biết máy nào vừa nối vào. Lấy mã để gửi cho cả nhóm bằng `sudo cat /etc/linux-sync.env`.
 
 Nếu là máy ảo trên cloud, mở cổng TCP 9000 ở tường lửa của nhà cung cấp, ví dụ Network Security Group trên Azure. Nếu máy có bật `ufw`, chạy thêm `sudo ufw allow 9000/tcp`. Với Tailscale thì không cần mở cổng ra Internet.
+
+### Dùng Tailscale
+
+Nhóm dùng Tailscale để có server tĩnh mà không phải thuê máy. Tailscale nối các máy của nhóm thành một mạng riêng. Mỗi máy có một địa chỉ cố định dạng `100.x.y.z` và một tên máy, dùng được từ bất kỳ đâu có Internet. Đường truyền được mã hóa, và gói miễn phí cho tối đa 6 người.
+
+**Trên máy làm server** (Ubuntu hoặc WSL Ubuntu đã bật systemd), cài Tailscale vào chính môi trường Linux chạy server.
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up --hostname=linux-sync-server
+tailscale ip -4
+```
+
+Lệnh `tailscale up` in ra một đường link. Mở link đó để đăng nhập tài khoản Tailscale của người làm server. `tailscale ip -4` in địa chỉ cố định của server. Sau đó cài server theo mục trên. Người làm server mời các thành viên vào mạng ở trang Users của Tailscale admin console, bấm Invite users.
+
+Nếu server chạy trong WSL, giữ một cửa sổ WSL mở trong lúc nhóm dùng, ví dụ cửa sổ đang chạy `journalctl -u linux-sync -f`, vì Windows tự tắt WSL khoảng 15 giây sau khi không còn cửa sổ nào. Mở lại WSL thì Tailscale và server tự chạy lại. Máy Windows cũng không được ngủ.
+
+**Trên máy mỗi thành viên**, nhận lời mời, cài Tailscale vào môi trường Linux chạy client (`curl -fsSL https://tailscale.com/install.sh | sh` rồi `sudo tailscale up`), rồi đặt trong `~/.bashrc`.
+
+```bash
+export SYNC_SERVER=linux-sync-server
+export SYNC_TOKEN=ma_bi_mat_cua_nhom
+```
+
+Nếu tên máy không phân giải được, dùng địa chỉ `100.x.y.z` thay cho tên. Kiểm tra mạng bằng `tailscale ping linux-sync-server`.
 
 ### Cấu hình client
 
