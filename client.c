@@ -23,8 +23,13 @@ enum command
     CMD_CHECK = 2,
     CMD_PUT = 3,
     CMD_QUIT = 4,
-    CMD_LS = 6
+    CMD_GET = 5,
+    CMD_LS = 6,
+    CMD_TREE = 7
 };
+
+/* Giới hạn số mục server được gửi trong một lần clone, tránh dùng hết bộ nhớ. */
+#define SYNC_TREE_MAX 1000000u
 
 enum status
 {
@@ -61,6 +66,28 @@ struct sync_stats
     unsigned failed;
 };
 
+struct clone_stats
+{
+    unsigned received;
+    unsigned same;
+    unsigned directories;
+    unsigned failed;
+};
+
+/* Một mục server gửi về cho lệnh clone: 'd' là thư mục, 'f' là tệp. */
+struct tree_entry
+{
+    char kind;
+    char *path;
+};
+
+struct tree_list
+{
+    struct tree_entry *items;
+    size_t count;
+    size_t capacity;
+};
+
 static void put16(unsigned char *cursor, uint16_t value)
 {
     value = htons(value);
@@ -95,6 +122,16 @@ static void put64(unsigned char *cursor, uint64_t value)
         cursor[i] = (unsigned char) value;
         value >>= 8;
     }
+}
+
+static uint64_t get64(const unsigned char *cursor)
+{
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        value = (value << 8) | cursor[i];
+    }
+    return value;
 }
 
 /* Gửi hết dữ liệu, kể cả khi một lần send chưa gửi đủ. */
@@ -238,14 +275,14 @@ static int send_request(int fd, uint16_t command, const struct request *request)
         put32(metadata, count);
         memcpy(metadata + 4, request->path, count);
         length = 4 + count;
-        if (command == CMD_CHECK || command == CMD_PUT)
+        if (command == CMD_CHECK || command == CMD_PUT || command == CMD_GET)
         {
             put64(metadata + length, request->size);
             length += 8;
             memcpy(metadata + length, request->hash, SYNC_HASH_SIZE);
             length += SYNC_HASH_SIZE;
         }
-        else if (command != CMD_MKDIR)
+        else if (command != CMD_MKDIR && command != CMD_TREE)
         {
             errno = EINVAL;
             return -1;
@@ -713,10 +750,469 @@ static int list_remote(int fd)
     }
 }
 
+/* ---------- Lệnh clone: tải thư mục từ server về máy này ---------- */
+
+/* Ghi đủ dữ liệu vào tệp, xử lý trường hợp ghi thiếu. */
+static int write_all_file(int fd, const void *data, size_t length)
+{
+    const unsigned char *p = data;
+    while (length)
+    {
+        ssize_t bytes_written = write(fd, p, length);
+        if (bytes_written < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return -1;
+        }
+        if (bytes_written == 0)
+        {
+            errno = EIO;
+            return -1;
+        }
+        p += bytes_written;
+        length -= (size_t) bytes_written;
+    }
+    return 0;
+}
+
+/* Chỉ cho phép thay đích chưa có hoặc đích là tệp thường. */
+static int replaceable(int parent_fd, const char *filename)
+{
+    struct stat st;
+    if (fstatat(parent_fd, filename, &st, AT_SYMLINK_NOFOLLOW) == 0)
+    {
+        return S_ISREG(st.st_mode);
+    }
+    return errno == ENOENT;
+}
+
+/* Mở lần lượt các thư mục cha, không đi theo liên kết mềm, giống phía server.
+ * Hàm gọi phải đóng fd được trả về. */
+static int parent_directory(int root, const char *path, int create, char filename[SYNC_PATH_MAX + 1])
+{
+    char copy[SYNC_PATH_MAX + 1];
+    strcpy(copy, path);
+    char *last_slash = strrchr(copy, '/');
+    int current_fd = dup(root);
+    if (current_fd < 0)
+    {
+        return -1;
+    }
+    if (!last_slash)
+    {
+        strcpy(filename, copy);
+        return current_fd;
+    }
+    *last_slash = 0;
+    strcpy(filename, last_slash + 1);
+    char *save_position = NULL;
+    for (char *part = strtok_r(copy, "/", &save_position); part; part = strtok_r(NULL, "/", &save_position))
+    {
+        if (create && mkdirat(current_fd, part, 0755) < 0 && errno != EEXIST)
+        {
+            close(current_fd);
+            return -1;
+        }
+        int next_fd = openat(current_fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0)
+        {
+            close(current_fd);
+            return -1;
+        }
+        close(current_fd);
+        current_fd = next_fd;
+    }
+    return current_fd;
+}
+
+static void free_tree(struct tree_list *list)
+{
+    for (size_t i = 0; i < list->count; ++i)
+    {
+        free(list->items[i].path);
+    }
+    free(list->items);
+    *list = (struct tree_list) {0};
+}
+
+static int append_tree(struct tree_list *list, char kind, char *path)
+{
+    if (list->count == list->capacity)
+    {
+        size_t capacity = list->capacity ? list->capacity * 2 : 64;
+        struct tree_entry *items = realloc(list->items, capacity * sizeof *items);
+        if (!items)
+        {
+            return -1;
+        }
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count].kind = kind;
+    list->items[list->count].path = path;
+    ++list->count;
+    return 0;
+}
+
+/* Gửi TREE rồi nhận hết danh sách. Client phải nhận đủ danh sách trước khi gửi GET
+ * vì các gói TREE vẫn đang chiếm kết nối. Trả -1 khi mất đồng bộ giao thức. */
+static int recv_tree(int fd, const char *remote, struct tree_list *list, uint32_t *final_status)
+{
+    struct request request = {0};
+    strcpy(request.path, remote);
+    if (send_request(fd, CMD_TREE, &request) < 0)
+    {
+        return -1;
+    }
+    for (;;)
+    {
+        struct header item;
+        unsigned char data[1 + SYNC_PATH_MAX];
+        if (recv_header(fd, &item) != 1 || item.type != (RESPONSE_FLAG | CMD_TREE))
+        {
+            return -1;
+        }
+        if (item.length == 0 && (item.status == ST_OK || item.status == ST_ERROR))
+        {
+            *final_status = item.status;
+            return 0;
+        }
+        if (item.status != ST_READY || item.length < 2 || item.length > sizeof data ||
+            list->count >= SYNC_TREE_MAX || recv_exact(fd, data, item.length) != 1)
+        {
+            errno = EPROTO;
+            return -1;
+        }
+        char kind = (char) data[0];
+        size_t length = item.length - 1;
+        if ((kind != 'd' && kind != 'f') || memchr(data + 1, 0, length))
+        {
+            errno = EPROTO;
+            return -1;
+        }
+        char *path = malloc(length + 1);
+        if (!path)
+        {
+            return -1;
+        }
+        memcpy(path, data + 1, length);
+        path[length] = '\0';
+        /* Không tin đường dẫn từ server: chặn "..", đường dẫn tuyệt đối và .sync_tmp. */
+        if (!valid_path(path) || append_tree(list, kind, path) < 0)
+        {
+            free(path);
+            errno = EPROTO;
+            return -1;
+        }
+    }
+}
+
+static void make_local_directory(int root_fd, const char *relative, struct clone_stats *stats)
+{
+    char filename[SYNC_PATH_MAX + 1];
+    int ok = 0;
+    int parent_fd = parent_directory(root_fd, relative, 1, filename);
+    if (parent_fd >= 0)
+    {
+        if (mkdirat(parent_fd, filename, 0755) == 0 || errno == EEXIST)
+        {
+            int fd = openat(parent_fd, filename, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0)
+            {
+                ok = 1;
+                close(fd);
+            }
+        }
+        int saved_error = errno;
+        close(parent_fd);
+        errno = saved_error;
+    }
+    if (ok)
+    {
+        ++stats->directories;
+    }
+    else
+    {
+        fprintf(stderr, "MKDIR ERROR %s: %s\n", relative, strerror(errno));
+        ++stats->failed;
+    }
+}
+
+/* Tạo tệp tạm trong .sync_tmp của thư mục đích. Quyền 0644 còn được umask lọc như tệp thường. */
+static int create_temp(int temp_dir, char name[32])
+{
+    static unsigned counter;
+    for (int attempt = 0; attempt < 100; ++attempt)
+    {
+        snprintf(name, 32, "get-%ld-%u", (long) getpid(), counter++);
+        int fd = openat(temp_dir, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0 || errno != EEXIST)
+        {
+            return fd;
+        }
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+/* Tải một tệp. Nếu đã có bản local, gửi kèm kích thước và SHA-256 để server trả SAME
+ * khi giống. Tệp nhận vào tệp tạm, khớp SHA-256 mới thay tệp đích bằng renameat().
+ * Trả -1 khi mất đồng bộ giao thức, 0 nếu còn dùng được kết nối. */
+static int fetch_file(int socket_fd, int root_fd, int temp_dir, const char *remote, const char *relative,
+    struct clone_stats *stats)
+{
+    struct request request = {0};
+    char filename[SYNC_PATH_MAX + 1];
+    int length = snprintf(request.path, sizeof request.path, "%s/%s", remote, relative);
+    if (length < 0 || (size_t) length >= sizeof request.path || !valid_path(request.path))
+    {
+        fprintf(stderr, "Invalid/long path %s\n", relative);
+        ++stats->failed;
+        return 0;
+    }
+    int parent_fd = parent_directory(root_fd, relative, 1, filename);
+    if (parent_fd < 0)
+    {
+        fprintf(stderr, "FILE ERROR %s: %s\n", relative, strerror(errno));
+        ++stats->failed;
+        return 0;
+    }
+
+    /* Chưa có bản local thì để hash toàn 0, không trùng SHA-256 của tệp nào nên server luôn gửi. */
+    struct stat st;
+    if (fstatat(parent_fd, filename, &st, AT_SYMLINK_NOFOLLOW) == 0)
+    {
+        if (!S_ISREG(st.st_mode))
+        {
+            fprintf(stderr, "SKIP %s: local path is not a regular file\n", relative);
+            ++stats->failed;
+            close(parent_fd);
+            return 0;
+        }
+        /* Tệp local quá lớn thì server sẽ từ chối yêu cầu, nên coi như chưa có. */
+        if ((uint64_t) st.st_size <= SYNC_FILE_MAX)
+        {
+            int local_fd = openat(parent_fd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (local_fd < 0 || hash_fd(local_fd, request.hash) < 0)
+            {
+                fprintf(stderr, "FILE ERROR %s: %s\n", relative, strerror(errno));
+                if (local_fd >= 0)
+                {
+                    close(local_fd);
+                }
+                ++stats->failed;
+                close(parent_fd);
+                return 0;
+            }
+            close(local_fd);
+            request.size = (uint64_t) st.st_size;
+        }
+    }
+    else if (errno != ENOENT)
+    {
+        fprintf(stderr, "FILE ERROR %s: %s\n", relative, strerror(errno));
+        ++stats->failed;
+        close(parent_fd);
+        return 0;
+    }
+
+    struct header header;
+    unsigned char metadata[8 + SYNC_HASH_SIZE];
+    if (send_request(socket_fd, CMD_GET, &request) < 0 || recv_header(socket_fd, &header) != 1 ||
+        header.type != (RESPONSE_FLAG | CMD_GET))
+    {
+        goto network_error;
+    }
+    if (header.length == 0 && header.status == ST_SAME)
+    {
+        printf("SAME %s\n", relative);
+        ++stats->same;
+        close(parent_fd);
+        return 0;
+    }
+    if (header.length == 0 && header.status == ST_ERROR)
+    {
+        fprintf(stderr, "GET ERROR %s\n", relative);
+        ++stats->failed;
+        close(parent_fd);
+        return 0;
+    }
+    if (header.status != ST_READY || header.length != sizeof metadata ||
+        recv_exact(socket_fd, metadata, sizeof metadata) != 1)
+    {
+        goto network_error;
+    }
+    uint64_t size = get64(metadata);
+    if (size > SYNC_FILE_MAX)
+    {
+        goto network_error;
+    }
+
+    char temp_name[32];
+    int temp = create_temp(temp_dir, temp_name);
+    int write_error = temp < 0 ? errno : 0;
+    unsigned char buffer[SYNC_BUFFER_SIZE];
+    uint64_t remaining = size;
+    while (remaining)
+    {
+        size_t want = sizeof buffer;
+        if (remaining < sizeof buffer)
+        {
+            want = (size_t) remaining;
+        }
+        if (recv_exact(socket_fd, buffer, want) != 1)
+        {
+            if (temp >= 0)
+            {
+                close(temp);
+                unlinkat(temp_dir, temp_name, 0);
+            }
+            goto network_error;
+        }
+        /* Lỗi ghi đĩa vẫn phải đọc hết phần còn lại để giữ đúng giao thức. */
+        if (!write_error && write_all_file(temp, buffer, want) < 0)
+        {
+            write_error = errno;
+        }
+        remaining -= want;
+    }
+
+    int committed = 0;
+    unsigned char digest[SYNC_HASH_SIZE];
+    if (write_error)
+    {
+        fprintf(stderr, "FILE ERROR %s: %s\n", relative, strerror(write_error));
+    }
+    else if (hash_fd(temp, digest) < 0)
+    {
+        fprintf(stderr, "FILE ERROR %s: %s\n", relative, strerror(errno));
+    }
+    else if (memcmp(digest, metadata + 8, SYNC_HASH_SIZE) != 0)
+    {
+        fprintf(stderr, "GET ERROR %s: SHA-256 mismatch\n", relative);
+    }
+    else if (!replaceable(parent_fd, filename))
+    {
+        fprintf(stderr, "SKIP %s: local path is not a regular file\n", relative);
+    }
+    else if (renameat(temp_dir, temp_name, parent_fd, filename) < 0)
+    {
+        fprintf(stderr, "FILE ERROR %s: %s\n", relative, strerror(errno));
+    }
+    else
+    {
+        committed = 1;
+    }
+    if (temp >= 0)
+    {
+        close(temp);
+        if (!committed)
+        {
+            unlinkat(temp_dir, temp_name, 0);
+        }
+    }
+    close(parent_fd);
+    if (committed)
+    {
+        printf("GET OK %s (%llu bytes)\n", relative, (unsigned long long) size);
+        ++stats->received;
+    }
+    else
+    {
+        ++stats->failed;
+    }
+    return 0;
+network_error:
+    close(parent_fd);
+    return -1;
+}
+
+/* Tải thư mục remote trên server về thư mục local. Tệp chỉ có ở local được giữ nguyên.
+ * Trả -1 khi mất đồng bộ giao thức, 0 nếu còn dùng được kết nối. */
+static int clone_directory(int fd, const char *remote, const char *local)
+{
+    struct tree_list list = {0};
+    uint32_t status;
+    if (recv_tree(fd, remote, &list, &status) < 0)
+    {
+        free_tree(&list);
+        return -1;
+    }
+    if (status == ST_ERROR && list.count == 0)
+    {
+        fprintf(stderr, "Khong doc duoc thu muc %s tren server.\n", remote);
+        free_tree(&list);
+        return 0;
+    }
+    if (status == ST_ERROR)
+    {
+        fprintf(stderr, "Canh bao: server chi doc duoc mot phan thu muc %s.\n", remote);
+    }
+
+    if (mkdir(local, 0755) < 0 && errno != EEXIST)
+    {
+        perror(local);
+        free_tree(&list);
+        return 0;
+    }
+    int root_fd = open(local, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root_fd < 0)
+    {
+        perror(local);
+        free_tree(&list);
+        return 0;
+    }
+    /* Tệp tạm nằm trong cùng thư mục đích để renameat() không phải chép qua hệ thống tệp khác. */
+    if (mkdirat(root_fd, ".sync_tmp", 0700) < 0 && errno != EEXIST)
+    {
+        perror(".sync_tmp");
+        close(root_fd);
+        free_tree(&list);
+        return 0;
+    }
+    int temp_dir = openat(root_fd, ".sync_tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (temp_dir < 0)
+    {
+        perror(".sync_tmp");
+        close(root_fd);
+        free_tree(&list);
+        return 0;
+    }
+
+    struct clone_stats stats = {0};
+    int result = 0;
+    for (size_t i = 0; i < list.count && result == 0; ++i)
+    {
+        const struct tree_entry *entry = &list.items[i];
+        if (entry->kind == 'd')
+        {
+            make_local_directory(root_fd, entry->path, &stats);
+        }
+        else
+        {
+            result = fetch_file(fd, root_fd, temp_dir, remote, entry->path, &stats);
+        }
+    }
+    close(temp_dir);
+    /* Xóa .sync_tmp nếu đã rỗng; còn tệp sót lại thì giữ để không mất dữ liệu. */
+    unlinkat(root_fd, ".sync_tmp", AT_REMOVEDIR);
+    close(root_fd);
+    free_tree(&list);
+    if (result == 0)
+    {
+        printf("clone: received=%u same=%u failed=%u\n", stats.received, stats.same, stats.failed);
+    }
+    return result;
+}
+
 static void help(void)
 {
     puts("ls                         Xem muc trong thu muc goc cua server");
     puts("rsync <nguon-local> <dich-server>");
+    puts("clone <nguon-server> <dich-local>");
     puts("help                       Xem huong dan");
     puts("quit                       Dong ket noi");
 }
@@ -761,6 +1257,10 @@ static int run_commands(int fd)
         else if (second && !extra && strcmp(command, "rsync") == 0 && valid_path(second))
         {
             result = upload_directory(fd, first, second);
+        }
+        else if (second && !extra && strcmp(command, "clone") == 0 && valid_path(first))
+        {
+            result = clone_directory(fd, first, second);
         }
         else
         {
