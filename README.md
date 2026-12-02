@@ -140,7 +140,7 @@ Nếu là máy ảo trên cloud, mở cổng TCP 9000 ở tường lửa của n
 
 ### Dùng Tailscale
 
-Nhóm dùng Tailscale để có server tĩnh mà không phải thuê máy. Tailscale nối các máy của nhóm thành một mạng riêng. Mỗi máy có một địa chỉ cố định dạng `100.x.y.z` và một tên máy, dùng được từ bất kỳ đâu có Internet. Đường truyền được mã hóa, và gói miễn phí cho tối đa 6 người.
+Nhóm dùng Tailscale để có server tĩnh mà không phải thuê máy. Tailscale nối các máy của nhóm thành một mạng riêng. Mỗi máy có một địa chỉ cố định dạng `100.x.y.z` và một tên máy, dùng được từ bất kỳ đâu có Internet. Đường truyền được mã hóa, và dùng miễn phí.
 
 **Trên máy làm server** (Ubuntu hoặc WSL Ubuntu đã bật systemd), cài Tailscale vào chính môi trường Linux chạy server.
 
@@ -150,18 +150,24 @@ sudo tailscale up --hostname=linux-sync-server
 tailscale ip -4
 ```
 
-Lệnh `tailscale up` in ra một đường link. Mở link đó để đăng nhập tài khoản Tailscale của người làm server. `tailscale ip -4` in địa chỉ cố định của server. Sau đó cài server theo mục trên. Người làm server mời các thành viên vào mạng ở trang Users của Tailscale admin console, bấm Invite users.
+Lệnh `tailscale up` in ra một đường link. Mở link đó để đăng nhập tài khoản Tailscale của người làm server. `tailscale ip -4` in địa chỉ cố định của server. Sau đó cài server theo mục trên.
+
+Người làm server chia sẻ riêng máy server cho các thành viên, không mời họ vào cả mạng. Khi được mời vào mạng, theo cấu hình mặc định thành viên vào được mọi máy trong đó. Khi chỉ được chia sẻ một máy, họ chỉ thấy máy server, và máy server cũng không tự kết nối ngược sang máy của họ được. Cách chia sẻ:
+
+1. Vào trang Machines của Tailscale admin console, mở menu `...` ở dòng `linux-sync-server`, chọn Share.
+2. Chọn Copy invite link, bật Reusable link, bấm Copy share link rồi gửi link vào nhóm. Cũng có thể chọn Share by email để gửi tới email từng người.
+3. Link chưa dùng hết hạn sau 30 ngày. Khi cả nhóm đã nhận, có thể thu hồi link ở cùng hộp thoại Share bằng Revoke invite. Người đã nhận vẫn dùng được.
 
 Nếu server chạy trong WSL, giữ một cửa sổ WSL mở trong lúc nhóm dùng, ví dụ cửa sổ đang chạy `journalctl -u linux-sync -f`, vì Windows tự tắt WSL khoảng 15 giây sau khi không còn cửa sổ nào. Mở lại WSL thì Tailscale và server tự chạy lại. Máy Windows cũng không được ngủ.
 
-**Trên máy mỗi thành viên**, nhận lời mời, cài Tailscale vào môi trường Linux chạy client (`curl -fsSL https://tailscale.com/install.sh | sh` rồi `sudo tailscale up`), rồi đặt trong `~/.bashrc`.
+**Trên máy mỗi thành viên**, mở link chia sẻ, đăng nhập hoặc tạo tài khoản Tailscale miễn phí rồi chấp nhận. Cài Tailscale vào môi trường Linux chạy client (`curl -fsSL https://tailscale.com/install.sh | sh` rồi `sudo tailscale up`), đăng nhập bằng đúng tài khoản vừa chấp nhận, rồi đặt trong `~/.bashrc`.
 
 ```bash
-export SYNC_SERVER=linux-sync-server
+export SYNC_SERVER=100.x.y.z
 export SYNC_TOKEN=ma_bi_mat_cua_nhom
 ```
 
-Nếu tên máy không phân giải được, dùng địa chỉ `100.x.y.z` thay cho tên. Kiểm tra mạng bằng `tailscale ping linux-sync-server`.
+Thay `100.x.y.z` bằng địa chỉ in ra từ `tailscale ip -4` trên máy server. Với máy được chia sẻ, tên ngắn `linux-sync-server` không dùng được, chỉ dùng được tên đầy đủ dạng `linux-sync-server.<tên-mạng>.ts.net` hoặc địa chỉ IP. Kiểm tra mạng bằng `tailscale ping 100.x.y.z`.
 
 ### Cấu hình client
 
