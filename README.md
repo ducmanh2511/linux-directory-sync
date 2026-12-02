@@ -27,7 +27,7 @@ make
 ./server
 ```
 
-**Terminal 2** đứng cùng thư mục dự án rồi chạy `./client`. Mặc định client kết nối đến `127.0.0.1:9000`. Tại dấu nhắc `sync>`, dùng các lệnh sau.
+**Terminal 2** đứng cùng thư mục dự án rồi chạy `./client`. Mặc định client kết nối đến `127.0.0.1:9000`. Có thể chỉ định máy khác bằng `./client <máy> [cổng]`, trong đó `<máy>` là địa chỉ IPv4 hoặc tên máy. Tại dấu nhắc `sync>`, dùng các lệnh sau.
 
 | Lệnh | Tác dụng |
 |---|---|
@@ -107,6 +107,50 @@ Server nhận mỗi bản vào tệp tạm riêng. Sau khi nhận đủ và ki�
 ## Chạy giữa hai máy Linux
 
 Build trên cả hai máy. Máy A chạy `./server` và dùng `hostname -I` để xem địa chỉ IPv4 LAN. Máy B chạy `./client 192.168.1.10`, thay địa chỉ ví dụ bằng IPv4 LAN của A. TCP cổng 9000 cần truy cập được từ máy B. Nhập lệnh đồng bộ ở B và kiểm tra `storage2/` ở A.
+
+## Chạy trên server tĩnh
+
+Server tĩnh là một máy Linux luôn bật, có địa chỉ cố định. Cả nhóm nối vào đó thay vì chạy server trên máy của mình. Máy đó có thể là máy ảo trên cloud có IP công khai, hoặc một máy trong nhóm dùng Tailscale để có địa chỉ cố định dạng `100.x.y.z`.
+
+### Mã bí mật
+
+Server không đặt mã thì ai kết nối được đến cổng 9000 cũng đọc và ghi được. Khi server mở ra Internet, đặt cùng một mã ở server và mọi client qua biến môi trường `SYNC_TOKEN`. Tạo một mã ngẫu nhiên bằng lệnh sau.
+
+```bash
+openssl rand -hex 16
+```
+
+Mỗi phiên, client gửi mã trong gói đầu tiên (lệnh `AUTH`). Mã sai thì server chờ 1 giây, trả lỗi rồi đóng kết nối, và client in `Server tu choi ket noi`. Kết nối không gửi mã trong 10 giây cũng bị đóng. Dữ liệu và mã đi trên mạng không được mã hóa. Nếu cần mã hóa, nối qua Tailscale hoặc qua đường hầm SSH.
+
+### Cài server thành dịch vụ nền
+
+Trên máy chủ Ubuntu, đứng trong thư mục dự án và chạy.
+
+```bash
+sudo apt install build-essential libssl-dev
+make
+sudo install -D -m 755 server /opt/linux-sync/server
+echo "SYNC_TOKEN=$(openssl rand -hex 16)" | sudo tee /etc/linux-sync.env
+sudo chmod 600 /etc/linux-sync.env
+sudo cp deploy/linux-sync.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now linux-sync
+```
+
+Tệp `deploy/linux-sync.service` chạy server bằng một tài khoản tạm không có quyền gì và lưu dữ liệu ở `/var/lib/linux-sync/storage`. Server tự chạy lại khi bị lỗi hoặc khi máy khởi động lại. Xem log bằng `journalctl -u linux-sync -f`, trong đó dòng `CONNECTED from <IP>` cho biết máy nào vừa nối vào. Lấy mã để gửi cho cả nhóm bằng `sudo cat /etc/linux-sync.env`.
+
+Nếu là máy ảo trên cloud, mở cổng TCP 9000 ở tường lửa của nhà cung cấp, ví dụ Network Security Group trên Azure. Nếu máy có bật `ufw`, chạy thêm `sudo ufw allow 9000/tcp`. Với Tailscale thì không cần mở cổng ra Internet.
+
+### Cấu hình client
+
+Mỗi thành viên đặt một lần trong `~/.bashrc`, thay địa chỉ và mã bằng giá trị thật.
+
+```bash
+export SYNC_SERVER=20.1.2.3
+export SYNC_TOKEN=ma_bi_mat_cua_nhom
+```
+
+`SYNC_SERVER` nhận IPv4 hoặc tên máy, ví dụ tên máy trong Tailscale. Có thể đổi cổng bằng `SYNC_PORT`. Sau đó chỉ cần chạy `./client` là nối tới server tĩnh. Tham số dòng lệnh vẫn được ưu tiên, nên `./client 127.0.0.1` vẫn dùng được để thử với server local. Nếu không nối được trong 10 giây, client báo lỗi và thoát. Khi một bên mất mạng hoặc tắt máy đột ngột, TCP keepalive đóng kết nối sau khoảng 2 phút.
 
 ## Phạm vi
 

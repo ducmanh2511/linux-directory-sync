@@ -3,6 +3,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -12,12 +15,16 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define SYNC_PATH_MAX 4095
 #define SYNC_HASH_SIZE 32
 #define SYNC_BUFFER_SIZE 65536
 #define SYNC_FILE_MAX (UINT64_C(1024) * 1024 * 1024)
+#define SYNC_TOKEN_MAX 256
+/* Phiên mới phải gửi AUTH trong khoảng này, tránh kết nối lạ chiếm luồng mãi. */
+#define SYNC_AUTH_TIMEOUT 10
 enum command
 {
     CMD_MKDIR = 1,
@@ -26,7 +33,8 @@ enum command
     CMD_QUIT = 4,
     CMD_GET = 5,
     CMD_LS = 6,
-    CMD_TREE = 7
+    CMD_TREE = 7,
+    CMD_AUTH = 8
 };
 
 enum status
@@ -52,6 +60,9 @@ struct request
     char path[SYNC_PATH_MAX + 1];
     uint64_t size;
     unsigned char hash[SYNC_HASH_SIZE];
+    /* Chỉ dùng cho AUTH. */
+    char token[SYNC_TOKEN_MAX + 1];
+    size_t token_length;
 };
 
 struct storage
@@ -60,12 +71,15 @@ struct storage
     int temp_fd;
     char temp_path[PATH_MAX];
     pthread_mutex_t mutex;
+    /* Mã bí mật lấy từ biến SYNC_TOKEN; NULL nghĩa là không yêu cầu mã. Chỉ đọc sau khi khởi động. */
+    const char *token;
 };
 
 struct session
 {
     int socket_fd;
     unsigned id;
+    char peer[INET_ADDRSTRLEN];
     struct storage *storage;
 };
 
@@ -252,10 +266,36 @@ static int known_command(uint16_t type)
         case CMD_GET:
         case CMD_LS:
         case CMD_TREE:
+        case CMD_AUTH:
             return 1;
         default:
             return 0;
     }
+}
+
+/* AUTH chỉ mang mã bí mật: 4 byte độ dài rồi các byte của mã (có thể rỗng). */
+static int recv_auth(int fd, const struct header *header, struct request *request)
+{
+    unsigned char data[4 + SYNC_TOKEN_MAX];
+    if (header->length < 4 || header->length > sizeof data)
+    {
+        errno = EPROTO;
+        return -1;
+    }
+    if (recv_exact(fd, data, header->length) != 1)
+    {
+        return -1;
+    }
+    uint32_t count = get32(data);
+    if (header->length != 4 + count || memchr(data + 4, 0, count))
+    {
+        errno = EPROTO;
+        return -1;
+    }
+    memcpy(request->token, data + 4, count);
+    request->token[count] = '\0';
+    request->token_length = count;
+    return 0;
 }
 
 static int recv_request(int fd, const struct header *header, struct request *request)
@@ -265,6 +305,10 @@ static int recv_request(int fd, const struct header *header, struct request *req
     if (header->status || !known_command(header->type))
     {
         goto bad;
+    }
+    if (header->type == CMD_AUTH)
+    {
+        return recv_auth(fd, header, request);
     }
     if (header->type == CMD_QUIT || header->type == CMD_LS)
     {
@@ -978,12 +1022,42 @@ static int list_storage(struct session *session)
     return send_status(fd, CMD_LS, status);
 }
 
+/* So mã bằng CRYPTO_memcmp để thời gian so sánh không lộ mã đúng được bao nhiêu byte. */
+static int token_matches(const struct storage *server, const struct request *request)
+{
+    if (!server->token)
+    {
+        return 1;
+    }
+    size_t expected = strlen(server->token);
+    return request->token_length == expected && CRYPTO_memcmp(server->token, request->token, expected) == 0;
+}
+
+/* Bật TCP keepalive: client mất mạng hoặc tắt máy đột ngột thì luồng được giải phóng sau khoảng 2 phút. */
+static void enable_keepalive(int fd)
+{
+    int yes = 1, idle = 60, interval = 10, count = 6;
+    (void) setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof yes);
+    (void) setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    (void) setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval);
+    (void) setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof count);
+}
+
+static void set_receive_timeout(int fd, int seconds)
+{
+    struct timeval timeout = {seconds, 0};
+    (void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+}
+
 /* Mỗi luồng chạy hàm này cho một kết nối riêng. */
 static void *handle_client(void *argument)
 {
     struct session *session = argument;
     int fd = session->socket_fd;
-    printf("[session %u] CONNECTED\n", session->id);
+    int authenticated = 0;
+    printf("[session %u] CONNECTED from %s\n", session->id, session->peer);
+    enable_keepalive(fd);
+    set_receive_timeout(fd, SYNC_AUTH_TIMEOUT);
     for (;;)
     {
         struct header header;
@@ -996,6 +1070,35 @@ static void *handle_client(void *argument)
         if (thread_result < 0 || recv_request(fd, &header, &request) < 0)
         {
             fprintf(stderr, "[session %u] invalid/incomplete request\n", session->id);
+            break;
+        }
+        /* Gói đầu tiên bắt buộc là AUTH. Sau khi qua thì không gửi AUTH lại nữa. */
+        if (!authenticated)
+        {
+            if (header.type != CMD_AUTH)
+            {
+                fprintf(stderr, "[session %u] request before AUTH\n", session->id);
+                break;
+            }
+            if (!token_matches(session->storage, &request))
+            {
+                fprintf(stderr, "[session %u] AUTH failed from %s\n", session->id, session->peer);
+                /* Chờ 1 giây để việc dò mã bằng cách thử liên tục chậm đi. */
+                sleep(1);
+                (void) send_status(fd, CMD_AUTH, ST_ERROR);
+                break;
+            }
+            authenticated = 1;
+            set_receive_timeout(fd, 0);
+            if (send_status(fd, CMD_AUTH, ST_OK) < 0)
+            {
+                break;
+            }
+            continue;
+        }
+        if (header.type == CMD_AUTH)
+        {
+            fprintf(stderr, "[session %u] repeated AUTH\n", session->id);
             break;
         }
         if (header.type == CMD_QUIT)
@@ -1026,6 +1129,7 @@ static void *handle_client(void *argument)
 static void usage(const char *program)
 {
     fprintf(stderr, "Usage: %s [--root DIR] [--port PORT]\n", program);
+    fprintf(stderr, "  Dat bien SYNC_TOKEN de bat buoc client gui ma bi mat (nen dat khi server mo ra Internet).\n");
 }
 
 int main(int argc, char **argv)
@@ -1063,6 +1167,17 @@ int main(int argc, char **argv)
         }
     }
     struct storage state = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+    /* Đọc mã từ biến môi trường thay vì tham số dòng lệnh để mã không hiện trong lệnh ps. */
+    state.token = getenv("SYNC_TOKEN");
+    if (state.token && !*state.token)
+    {
+        state.token = NULL;
+    }
+    if (state.token && strlen(state.token) > SYNC_TOKEN_MAX)
+    {
+        fprintf(stderr, "SYNC_TOKEN qua dai (toi da %d ky tu).\n", SYNC_TOKEN_MAX);
+        return 1;
+    }
     if (open_storage(&state, root) < 0)
     {
         return 1;
@@ -1089,11 +1204,17 @@ int main(int argc, char **argv)
     }
     /* In log ngay để dễ quan sát hai phiên chạy đồng thời. */
     setvbuf(stdout, NULL, _IOLBF, 0);
-    printf("LISTEN port=%u root=%s\n", port, root);
+    printf("LISTEN port=%u root=%s auth=%s\n", port, root, state.token ? "token" : "none");
+    if (!state.token)
+    {
+        fprintf(stderr, "Canh bao: chua dat SYNC_TOKEN, ai ket noi duoc toi cong %u cung doc ghi duoc.\n", port);
+    }
     unsigned next_id = 1;
     for (;;)
     {
-        int fd = accept(listener, NULL, NULL);
+        struct sockaddr_in peer_address;
+        socklen_t peer_length = sizeof peer_address;
+        int fd = accept(listener, (struct sockaddr *) &peer_address, &peer_length);
         if (fd < 0)
         {
             if (errno == EINTR)
@@ -1112,8 +1233,12 @@ int main(int argc, char **argv)
         }
         * session = (struct session)
         {
-            fd, next_id++, &state
+            .socket_fd = fd, .id = next_id++, .storage = &state
         };
+        if (!inet_ntop(AF_INET, &peer_address.sin_addr, session->peer, sizeof session->peer))
+        {
+            strcpy(session->peer, "?");
+        }
         pthread_attr_t attr;
         int thread_result = pthread_attr_init(&attr);
         if (thread_result != 0)

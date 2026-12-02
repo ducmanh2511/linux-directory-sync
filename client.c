@@ -3,6 +3,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <openssl/evp.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,12 +14,15 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define SYNC_PATH_MAX 4095
 #define SYNC_HASH_SIZE 32
 #define SYNC_BUFFER_SIZE 65536
 #define SYNC_FILE_MAX (UINT64_C(1024) * 1024 * 1024)
+#define SYNC_TOKEN_MAX 256
+#define SYNC_CONNECT_TIMEOUT 10
 enum command
 {
     CMD_MKDIR = 1,
@@ -25,7 +31,8 @@ enum command
     CMD_QUIT = 4,
     CMD_GET = 5,
     CMD_LS = 6,
-    CMD_TREE = 7
+    CMD_TREE = 7,
+    CMD_AUTH = 8
 };
 
 /* Giới hạn số mục server được gửi trong một lần clone, tránh dùng hết bộ nhớ. */
@@ -1284,31 +1291,154 @@ static int run_commands(int fd)
     return result;
 }
 
-int main(int argc, char **argv)
+/* Bật TCP keepalive: nếu server mất mạng hoặc tắt đột ngột, kết nối bị đóng sau khoảng 2 phút
+ * thay vì client chờ mãi. */
+static void enable_keepalive(int fd)
 {
-    uint16_t port = 9000;
-    if (argc > 3 || (argc == 3 && parse_port(argv[2], &port) < 0))
-    {
-        fprintf(stderr, "Usage: %s [IPv4 [port]]\n", argv[0]);
-        return 1;
-    }
-    const char *host = argc >= 2 ? argv[1] : "127.0.0.1";
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port)};
-    if (inet_pton(AF_INET, host, &address.sin_addr) != 1)
-    {
-        fprintf(stderr, "Dia chi IPv4 khong hop le: %s\n", host);
-        return 1;
-    }
+    int yes = 1, idle = 60, interval = 10, count = 6;
+    (void) setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof yes);
+    (void) setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    (void) setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval);
+    (void) setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof count);
+}
 
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+/* Phân giải tên máy (IPv4, tên miền hoặc tên trong mạng Tailscale) rồi thử lần lượt từng địa chỉ.
+ * Server chỉ nghe IPv4 nên chỉ lấy địa chỉ IPv4. Mỗi lần thử chờ tối đa SYNC_CONNECT_TIMEOUT giây. */
+static int connect_server(const char *host, const char *port)
+{
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
+    struct addrinfo *addresses;
+    int return_code = getaddrinfo(host, port, &hints, &addresses);
+    if (return_code != 0)
+    {
+        fprintf(stderr, "Khong tim thay may chu %s: %s\n", host, gai_strerror(return_code));
+        return -1;
+    }
+    int fd = -1;
+    int saved_error = 0;
+    for (struct addrinfo *address = addresses; address; address = address->ai_next)
+    {
+        fd = socket(address->ai_family, address->ai_socktype | SOCK_CLOEXEC, address->ai_protocol);
+        if (fd < 0)
+        {
+            saved_error = errno;
+            continue;
+        }
+        /* Trên Linux, SO_SNDTIMEO cũng giới hạn thời gian connect(). Kết nối xong thì bỏ giới hạn. */
+        struct timeval timeout = {SYNC_CONNECT_TIMEOUT, 0}, no_timeout = {0, 0};
+        (void) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0)
+        {
+            (void) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &no_timeout, sizeof no_timeout);
+            break;
+        }
+        saved_error = errno == EINPROGRESS ? ETIMEDOUT : errno;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(addresses);
     if (fd < 0)
     {
-        perror("socket");
+        fprintf(stderr, "Khong ket noi duoc %s:%s: %s\n", host, port, strerror(saved_error));
+    }
+    return fd;
+}
+
+/* Gói đầu tiên của mỗi phiên: gửi mã bí mật trong biến SYNC_TOKEN (rỗng nếu chưa đặt).
+ * Server không đặt mã thì nhận mọi kết nối; có đặt thì mã phải khớp. */
+static int authenticate(int fd)
+{
+    const char *token = getenv("SYNC_TOKEN");
+    if (!token)
+    {
+        token = "";
+    }
+    size_t length = strlen(token);
+    if (length > SYNC_TOKEN_MAX)
+    {
+        fprintf(stderr, "SYNC_TOKEN qua dai (toi da %d ky tu).\n", SYNC_TOKEN_MAX);
+        return -1;
+    }
+    unsigned char data[4 + SYNC_TOKEN_MAX];
+    put32(data, (uint32_t) length);
+    memcpy(data + 4, token, length);
+    struct header header =
+    {
+        CMD_AUTH, 0, (uint32_t) (4 + length)
+    };
+    uint32_t status;
+    if (send_header(fd, &header) < 0 || send_all(fd, data, 4 + length) < 0 ||
+        recv_status(fd, CMD_AUTH, &status) < 0)
+    {
+        fprintf(stderr, "Server dong ket noi khi xac thuc.\n");
+        return -1;
+    }
+    if (status != ST_OK)
+    {
+        fprintf(stderr, "Server tu choi ket noi: SYNC_TOKEN sai hoac chua dat.\n");
+        return -1;
+    }
+    return 0;
+}
+
+static void usage(const char *program)
+{
+    fprintf(stderr, "Usage: %s [host [port]]\n", program);
+    fprintf(stderr, "  host: IPv4 hoac ten may. Mac dinh lay tu SYNC_SERVER, khong co thi 127.0.0.1.\n");
+    fprintf(stderr, "  port: mac dinh lay tu SYNC_PORT, khong co thi 9000.\n");
+    fprintf(stderr, "  Ma bi mat (neu server yeu cau) dat trong bien SYNC_TOKEN.\n");
+}
+
+int main(int argc, char **argv)
+{
+    /* Thứ tự ưu tiên: tham số dòng lệnh, rồi biến môi trường, rồi 127.0.0.1:9000.
+     * Đặt SYNC_SERVER một lần để client luôn nối tới server tĩnh của nhóm. */
+    const char *host = getenv("SYNC_SERVER");
+    const char *port_text = getenv("SYNC_PORT");
+    if (!host || !*host)
+    {
+        host = "127.0.0.1";
+    }
+    if (!port_text || !*port_text)
+    {
+        port_text = "9000";
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--help"))
+    {
+        usage(argv[0]);
+        return 0;
+    }
+    if (argc > 3)
+    {
+        usage(argv[0]);
         return 1;
     }
-    if (connect(fd, (struct sockaddr *)&address, sizeof address) < 0)
+    if (argc >= 2)
     {
-        perror("connect");
+        host = argv[1];
+    }
+    if (argc == 3)
+    {
+        port_text = argv[2];
+    }
+    uint16_t port;
+    if (parse_port(port_text, &port) < 0)
+    {
+        fprintf(stderr, "Cong khong hop le: %s\n", port_text);
+        usage(argv[0]);
+        return 1;
+    }
+    char port_string[6];
+    snprintf(port_string, sizeof port_string, "%u", (unsigned) port);
+
+    int fd = connect_server(host, port_string);
+    if (fd < 0)
+    {
+        return 1;
+    }
+    enable_keepalive(fd);
+    if (authenticate(fd) < 0)
+    {
         close(fd);
         return 1;
     }
