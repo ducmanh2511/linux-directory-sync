@@ -1,0 +1,24 @@
+# Chạy server như một dịch vụ nền trên máy chủ Linux, tự bật lại khi máy khởi động.
+# Cách cài xem mục "Chạy trên server tĩnh" trong README.md.
+[Unit]
+Description=Linux directory sync server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Mã bí mật nằm trong tệp này, dạng một dòng SYNC_TOKEN=...
+EnvironmentFile=/etc/linux-sync.env
+ExecStart=/opt/linux-sync/server --root /var/lib/linux-sync/storage --port 9000
+Restart=on-failure
+RestartSec=2
+
+# Chạy bằng một tài khoản tạm không có quyền gì, chỉ ghi được vào /var/lib/linux-sync.
+DynamicUser=yes
+StateDirectory=linux-sync
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
